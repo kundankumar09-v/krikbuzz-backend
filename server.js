@@ -61,7 +61,34 @@ app.use('/api', async (req, res, next) => {
     next();
   } catch (err) {
     console.error('Database connection failed:', err);
-    res.status(500).json({ error: 'Database connection failed', message: err.message });
+    const servers = err.reason?.servers ? [...err.reason.servers.values()] : [];
+    const raw = process.env.MONGODB_URI || '';
+    let dbHost = 'UNKNOWN';
+    if (!raw) {
+      dbHost = 'MISSING';
+    } else if (raw !== raw.trim()) {
+      dbHost = 'HAS_SPACES';
+    } else if (/^['"]|['"]$/.test(raw)) {
+      dbHost = 'HAS_QUOTES';
+    } else if (raw.split('@').length > 2) {
+      dbHost = 'UNENCODED_AT_IN_PASSWORD';
+    } else {
+      try {
+        dbHost = new URL(raw).host;
+      } catch {
+        dbHost = 'INVALID_URI_FORMAT';
+      }
+    }
+    res.status(500).json({
+      error: 'Database connection failed',
+      message: err.message,
+      dbHost,
+      code: err.code || null,
+      cause: err.cause?.message || null,
+      serverErrors: servers
+        .map((s) => s.error && { address: s.address, message: s.error.message, code: s.error.code })
+        .filter(Boolean),
+    });
   }
 });
 
