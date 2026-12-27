@@ -5,26 +5,45 @@ const { authenticate } = require('../middleware/auth');
 const Match = require('../models/Match');
 const { getProvider, startMatchPolling } = require('../services/liveDataService');
 
-const RAPIDAPI_HOST = 'cricket-live-line1.p.rapidapi.com';
+const RAPIDAPI_HOST = process.env.RAPIDAPI_HOST || 'cricket-live-line1.p.rapidapi.com';
 
 function getRapidApiKey() {
-  return process.env['X-RapidAPI-Key'] || process.env.RAPIDAPI_KEY || '';
+  return process.env.RAPIDAPI_KEY || process.env['X-RapidAPI-Key'] || '';
+}
+
+function mapRapidStatus(matchStatus, resultText = '') {
+  const raw = String(matchStatus || '').trim().toLowerCase();
+  if (['finished', 'completed', 'complete', 'result', 'ended', 'abandoned'].includes(raw)) {
+    return 'COMPLETED';
+  }
+  if (raw === 'live') {
+    if (/\bwon by\b|\bmatch tied\b|\bmatch drawn\b|\bno result\b|\babandoned\b|\bmatch ended\b/i.test(resultText)) {
+      return 'COMPLETED';
+    }
+    return 'LIVE';
+  }
+  return 'UPCOMING';
 }
 
 function normalizeRapidMatch(m) {
-  const scoreA = m.team_a_scores ? `${m.team_a_short || m.team_a} ${m.team_a_scores}${m.team_a_over ? ` (${m.team_a_over})` : ''}` : '';
-  const scoreB = m.team_b_scores ? `${m.team_b_short || m.team_b} ${m.team_b_scores}${m.team_b_over ? ` (${m.team_b_over})` : ''}` : '';
+  const scoreA = m.team_a_scores
+    ? `${m.team_a_short || m.team_a} ${m.team_a_scores}${m.team_a_over ? ` (${m.team_a_over})` : ''}`
+    : '';
+  const scoreB = m.team_b_scores
+    ? `${m.team_b_short || m.team_b} ${m.team_b_scores}${m.team_b_over ? ` (${m.team_b_over})` : ''}`
+    : '';
   const score = [scoreA, scoreB].filter(Boolean).join(' • ');
+  const resultText = String(m.result || '').trim();
 
   return {
     id: String(m.match_id),
     name: `${m.team_a} vs ${m.team_b}`,
-    status: m.match_status === 'Live' ? 'LIVE' : 'UPCOMING',
+    status: mapRapidStatus(m.match_status, resultText),
     matchType: m.match_type || '',
     series: m.series || '',
     venue: m.venue || '',
     score,
-    statusText: m.toss || m.result || m.matchs || '',
+    statusText: resultText || m.toss || m.matchs || '',
     startingAt: m.date_time || '',
   };
 }
@@ -41,10 +60,81 @@ async function fetchRapidHome() {
   return Array.isArray(res.data?.data) ? res.data.data : [];
 }
 
+function parseRapidScore(found, liveMatch) {
+  const currentInnings = parseInt(found.current_inning, 10) || 1;
+  const inningKey = String(currentInnings);
+
+  const isScoreObj = (v) => v && typeof v === 'object' && 'score' in v;
+  const currentInningScores = [
+    found.team_b_score?.[inningKey],
+    found.team_a_score?.[inningKey],
+  ].filter(isScoreObj);
+  const allScores = [
+    ...Object.values(found.team_b_score || {}),
+    ...Object.values(found.team_a_score || {}),
+  ].filter(isScoreObj);
+
+  const activeScore =
+    currentInningScores.find((v) => Number(v.score) > 0 || Number(v.wicket) > 0 || Number(v.ball) > 0) ||
+    currentInningScores[0] ||
+    allScores.find((v) => Number(v.score) > 0 || Number(v.wicket) > 0 || Number(v.ball) > 0) ||
+    allScores[0] ||
+    {};
+
+  const teamAFallback = found.team_a_score?.[inningKey] === activeScore ? found.team_a_over : '';
+  const teamBFallback = found.team_b_score?.[inningKey] === activeScore ? found.team_b_over : '';
+  const rawOver =
+    activeScore.over ||
+    teamBFallback ||
+    teamAFallback ||
+    found.team_b_over ||
+    found.team_a_over ||
+    '0';
+
+  const runs = Number(activeScore.score) || 0;
+  const wickets = Number(activeScore.wicket) || 0;
+  const oversNum = parseFloat(rawOver) || 0;
+  const wholeOvers = Math.floor(oversNum);
+  const partialBalls = Math.min(5, Math.max(0, Math.round((oversNum - wholeOvers) * 10)));
+  const oversLegalBalls = wholeOvers * 6 + partialBalls;
+  const apiBalls = Number(activeScore.ball);
+  const legalBalls = Number.isFinite(apiBalls) && apiBalls >= oversLegalBalls ? apiBalls : oversLegalBalls;
+  const ballsInCurrentOver = legalBalls % 6;
+  const runRate = legalBalls > 0 ? Math.round((runs / (legalBalls / 6)) * 100) / 100 : 0;
+
+  const isT20 = /t20/i.test(liveMatch.matchType);
+  const isOdi = /odi/i.test(liveMatch.matchType);
+  const maxOvers = isOdi ? 50 : isT20 ? 20 : null;
+  const isCompleted =
+    liveMatch.status === 'COMPLETED' ||
+    (maxOvers !== null && currentInnings === 2 && oversNum >= maxOvers);
+
+  const rawCurrentOver = isCompleted ? Math.max(1, wholeOvers) : wholeOvers + 1;
+  const currentOver = maxOvers !== null ? Math.min(rawCurrentOver, maxOvers) : rawCurrentOver;
+
+  return {
+    currentInnings,
+    currentOver,
+    isCompleted,
+    status: isCompleted ? 'COMPLETED' : liveMatch.status,
+    providerScorecard: {
+      runs,
+      wickets,
+      overs: oversNum,
+      runRate,
+      currentInnings,
+      currentOver,
+      ballsInCurrentOver,
+      isCompleted,
+      status: isCompleted ? 'COMPLETED' : liveMatch.status,
+    },
+  };
+}
+
 function handleProviderError(res, err) {
   if (err.code === 'LIVE_PROVIDER_NOT_CONFIGURED') {
     return res.status(503).json({
-      error: 'Live cricket data is not configured. Set X-RapidAPI-Key or SPORTMONKS_API_TOKEN in backend/.env.',
+      error: 'Live cricket data is not configured. Set RAPIDAPI_KEY or SPORTMONKS_API_TOKEN in backend/.env.',
     });
   }
 
@@ -56,9 +146,11 @@ router.get('/matches', authenticate, async (req, res) => {
   try {
     if (getRapidApiKey()) {
       const items = await fetchRapidHome();
-      const matches = items.filter((m) => m.match_status === 'Live').map(normalizeRapidMatch);
-      const upcomingMatches = items.filter((m) => m.match_status === 'Upcoming').map(normalizeRapidMatch);
-      return res.json({ matches, upcomingMatches });
+      const normalized = items.map(normalizeRapidMatch);
+      const matches = normalized.filter((m) => m.status === 'LIVE');
+      const upcomingMatches = normalized.filter((m) => m.status === 'UPCOMING');
+      const completedMatches = normalized.filter((m) => m.status === 'COMPLETED');
+      return res.json({ matches, upcomingMatches, completedMatches });
     }
 
     const provider = getProvider('sportmonks');
@@ -87,48 +179,32 @@ router.post('/matches/select', authenticate, async (req, res) => {
       }
       const liveMatch = normalizeRapidMatch(found);
       if (liveMatch.status !== 'LIVE') {
-        return res.status(409).json({ error: 'This fixture is not live yet.' });
+        return res.status(409).json({
+          error:
+            liveMatch.status === 'COMPLETED'
+              ? 'This fixture has already ended.'
+              : 'This fixture is not live yet.',
+        });
       }
 
-      const inningKey = String(found.current_inning || 1);
-      const candidates = [
-        found.team_b_score?.[inningKey],
-        found.team_a_score?.[inningKey],
-        ...Object.values(found.team_b_score || {}),
-        ...Object.values(found.team_a_score || {}),
-      ].filter((v) => v && typeof v === 'object' && 'score' in v);
-
-      const activeScore = candidates.find((v) => Number(v.score) > 0 || Number(v.ball) > 0) || candidates[0] || {};
-      const parsedOver = parseInt(String(activeScore.over || found.team_a_over || found.team_b_over || '1').split('.')[0], 10) || 1;
-      const runs = Number(activeScore.score) || 0;
-      const wickets = Number(activeScore.wicket) || 0;
-      const oversNum = parseFloat(activeScore.over || found.team_a_over || found.team_b_over || '0') || 0;
-      const legalBalls = Number(activeScore.ball) || (Math.floor(oversNum) * 6 + Math.round((oversNum % 1) * 10));
-      const runRate = legalBalls > 0 ? Math.round((runs / (legalBalls / 6)) * 100) / 100 : 0;
-      const currentInnings = parseInt(found.current_inning, 10) || 1;
+      const parsed = parseRapidScore(found, liveMatch);
+      liveMatch.status = parsed.status;
 
       const match = await Match.findByIdAndUpdate(
         liveMatch.id,
         {
           $set: {
             name: liveMatch.name,
-            status: liveMatch.status,
+            status: parsed.status,
+            matchType: liveMatch.matchType,
             dataSource: 'rapidapi',
             score: liveMatch.score,
             statusText: liveMatch.statusText,
-            currentInnings,
-            currentOver: parsedOver,
-            providerStatus: 'LIVE',
+            currentInnings: parsed.currentInnings,
+            currentOver: parsed.currentOver,
+            providerStatus: parsed.status,
             providerLastFetched: new Date(),
-            providerScorecard: {
-              runs,
-              wickets,
-              overs: oversNum,
-              runRate,
-              currentInnings,
-              currentOver: parsedOver,
-              ballsInCurrentOver: legalBalls % 6,
-            },
+            providerScorecard: parsed.providerScorecard,
           },
         },
         { new: true, upsert: true, setDefaultsOnInsert: true }
