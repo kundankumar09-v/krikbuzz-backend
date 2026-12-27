@@ -1,14 +1,25 @@
 const express = require('express');
 const axios = require('axios');
+const mongoose = require('mongoose');
 const router = express.Router();
 const { authenticate } = require('../middleware/auth');
 const Match = require('../models/Match');
 const { getProvider, startMatchPolling } = require('../services/liveDataService');
 
 const RAPIDAPI_HOST = process.env.RAPIDAPI_HOST || 'cricket-live-line1.p.rapidapi.com';
+const CACHE_TTL_MS = Number(process.env.RAPIDAPI_CACHE_TTL_MS) || 5 * 60 * 1000;
+const RATE_LIMIT_COOLDOWN_MS = 30 * 60 * 1000;
+const CACHE_DOC_ID = 'rapidapi_home';
 
 function getRapidApiKey() {
   return process.env.RAPIDAPI_KEY || process.env['X-RapidAPI-Key'] || '';
+}
+
+function getCacheCollection() {
+  if (mongoose.connection.readyState !== 1 || !mongoose.connection.db) {
+    return null;
+  }
+  return mongoose.connection.db.collection('api_cache');
 }
 
 function mapRapidStatus(matchStatus, resultText = '') {
@@ -48,16 +59,91 @@ function normalizeRapidMatch(m) {
   };
 }
 
+async function loadSavedMatchesFromDb() {
+  const docs = await Match.find({ _id: { $ne: 'demo' }, dataSource: 'rapidapi' })
+    .sort({ providerLastFetched: -1 })
+    .limit(10)
+    .lean();
+
+  return docs.map((d) => ({
+    id: String(d._id),
+    name: d.name || 'Saved Match',
+    status: d.status || 'COMPLETED',
+    matchType: d.matchType || '',
+    series: '',
+    venue: '',
+    score: d.score || '',
+    statusText: d.statusText || '',
+    startingAt: '',
+  }));
+}
+
 async function fetchRapidHome() {
-  const apiKey = getRapidApiKey();
-  const res = await axios.get(`https://${RAPIDAPI_HOST}/home`, {
-    headers: {
-      'x-rapidapi-key': apiKey,
-      'x-rapidapi-host': RAPIDAPI_HOST,
-    },
-    timeout: 12000,
-  });
-  return Array.isArray(res.data?.data) ? res.data.data : [];
+  const col = getCacheCollection();
+  const now = Date.now();
+  let cached = null;
+
+  if (col) {
+    cached = await col.findOne({ _id: CACHE_DOC_ID });
+    if (cached?.items?.length && now - Number(cached.fetchedAt || 0) < CACHE_TTL_MS) {
+      return { items: cached.items, fromCache: true, rateLimited: false };
+    }
+    if (cached?.cooldownUntil && now < Number(cached.cooldownUntil)) {
+      return {
+        items: Array.isArray(cached.items) ? cached.items : [],
+        fromCache: true,
+        rateLimited: true,
+      };
+    }
+  }
+
+  try {
+    const apiKey = getRapidApiKey();
+    const res = await axios.get(`https://${RAPIDAPI_HOST}/home`, {
+      headers: {
+        'x-rapidapi-key': apiKey,
+        'x-rapidapi-host': RAPIDAPI_HOST,
+      },
+      timeout: 12000,
+    });
+    const isList = Array.isArray(res.data?.data);
+    const items = isList ? res.data.data : [];
+
+    if (items.length > 0 && col) {
+      await col.updateOne(
+        { _id: CACHE_DOC_ID },
+        { $set: { items, fetchedAt: now, cooldownUntil: 0 } },
+        { upsert: true }
+      );
+    } else if (!isList && cached?.items?.length) {
+      return { items: cached.items, fromCache: true, rateLimited: false };
+    }
+
+    return { items, fromCache: false, rateLimited: false };
+  } catch (err) {
+    const status = err.response?.status;
+    if (status === 429) {
+      if (col) {
+        await col.updateOne(
+          { _id: CACHE_DOC_ID },
+          { $set: { cooldownUntil: now + RATE_LIMIT_COOLDOWN_MS } },
+          { upsert: true }
+        );
+      }
+      console.warn('RapidAPI limit hit (429); serving cached/saved matches for 30m.');
+      return {
+        items: Array.isArray(cached?.items) ? cached.items : [],
+        fromCache: true,
+        rateLimited: true,
+      };
+    }
+
+    if (cached?.items?.length) {
+      console.warn(`RapidAPI failed (${status || err.message}); serving stale cache.`);
+      return { items: cached.items, fromCache: true, rateLimited: false };
+    }
+    throw err;
+  }
 }
 
 function parseRapidScore(found, liveMatch) {
@@ -145,12 +231,17 @@ function handleProviderError(res, err) {
 router.get('/matches', authenticate, async (req, res) => {
   try {
     if (getRapidApiKey()) {
-      const items = await fetchRapidHome();
-      const normalized = items.map(normalizeRapidMatch);
+      const { items, fromCache, rateLimited } = await fetchRapidHome();
+      let normalized = items.map(normalizeRapidMatch);
+
+      if (normalized.length === 0 && rateLimited) {
+        normalized = await loadSavedMatchesFromDb();
+      }
+
       const matches = normalized.filter((m) => m.status === 'LIVE');
       const upcomingMatches = normalized.filter((m) => m.status === 'UPCOMING');
       const completedMatches = normalized.filter((m) => m.status === 'COMPLETED');
-      return res.json({ matches, upcomingMatches, completedMatches });
+      return res.json({ matches, upcomingMatches, completedMatches, cached: fromCache, rateLimited });
     }
 
     const provider = getProvider('sportmonks');
@@ -172,11 +263,32 @@ router.post('/matches/select', authenticate, async (req, res) => {
 
   try {
     if (getRapidApiKey()) {
-      const items = await fetchRapidHome();
+      const { items, rateLimited } = await fetchRapidHome();
       const found = items.find((m) => String(m.match_id) === fixtureId);
+
       if (!found) {
+        if (rateLimited) {
+          const existing = await Match.findById(fixtureId).lean();
+          if (existing) {
+            return res.json({
+              matchId: String(existing._id),
+              match: {
+                id: String(existing._id),
+                name: existing.name,
+                status: existing.status,
+                matchType: existing.matchType || '',
+                score: existing.score || '',
+                statusText: existing.statusText || '',
+              },
+              cached: true,
+              rateLimited: true,
+            });
+          }
+          return res.status(429).json({ error: 'RapidAPI limit reached. Showing saved/demo data.' });
+        }
         return res.status(404).json({ error: 'Fixture not found.' });
       }
+
       const liveMatch = normalizeRapidMatch(found);
       if (liveMatch.status !== 'LIVE') {
         return res.status(409).json({
